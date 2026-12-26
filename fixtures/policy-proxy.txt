@@ -1,0 +1,6 @@
+# Reward proxy policy: the tallying proxy on loopback, in front of Mock.
+scheme http
+host 127.0.0.1
+port 8932
+allow_http true
+allow_private true

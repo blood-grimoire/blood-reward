@@ -1,0 +1,617 @@
+// Blood Reward — a read-only Balance Reward eligibility
+// reporter written in Blood, of the blood-grimoire house. One
+// of the Ledger writing's casts of Batch D: the read family, on
+// the Xahau testnet.
+//
+// The law of this spell, stated in its own house: Reward reads
+// an account's reward facts from the ledger and reports the
+// eligibility verdict those facts earn. The spell reports; it
+// never claims. No code path in this spell builds, prepares, or
+// submits a ClaimReward transaction: the claim build waits for
+// a separate signing ruling that does not exist, and this spell
+// does not grow one in the meantime. The boundary stands here,
+// in SPELL.md, and in spell.yaml's prohibited list.
+//
+// The eligibility rule, sourced: the Xahau documentation's
+// "Balance Adjustments" page (Xahau Docs, Features) and its
+// ClaimReward transaction page. Opting in to Balance Rewards
+// is itself a ClaimReward transaction; a successful opt-in
+// starts the account's average-balance statistics, which stand
+// on the AccountRoot as four fields: RewardAccumulator (the
+// area under the balance-time graph since the last claim),
+// RewardLgrFirst (the ledger of the last ClaimReward),
+// RewardLgrLast (the ledger of the last transaction in or out
+// of the account), and RewardTime (the ledger time of the last
+// claim). An account whose AccountRoot carries none of these
+// fields has not opted in and holds no statistics: nothing has
+// accrued and nothing can be claimed. An account that carries
+// them is opted in and accruing; the claim itself, and the
+// delay parameter the genesis Hook enforces between claims,
+// belong to the claim path this spell never enters. The field
+// names stand in blood-xrpl's fields_xahau.blood, generated
+// from the Xahau definitions.
+//
+// What the spell reads: one account_info read. What it
+// computes: opted_in from the presence of the reward fields,
+// ledgers_since_first from the response's ledger_index less
+// RewardLgrFirst, and the verdict the facts earn:
+// not_opted_in, or opted_in_accruing. A not-eligible verdict
+// on real facts is a valid verdict and stands as found.
+//
+// Usage: blood_reward <policy-file> <account> [node-url]
+//   The node defaults to http://xahau-test.net:51234/ — the
+//   Xahau testnet node in a plain-HTTP form. From this court's
+//   machine the node's plain-HTTP port does not answer and its
+//   HTTPS port is closed to this spell by the house rule below,
+//   so the Blood binary's live tier in this chapter is the
+//   court's Mock; the live node reads stand in the Python
+//   cross-check, which reads the same accounts over HTTPS. The
+//   chapter states the tier in the open, as the house requires.
+//
+// Verdicts:
+//   REWARD account=<a> balance_drops=<n> opted_in=<b>
+//        reward_accumulator=<hex|absent>
+//        reward_lgr_first=<n|absent> reward_lgr_last=<n|absent>
+//        reward_time=<n|absent> ledgers_since_first=<n|absent>
+//        verdict=<not_opted_in|opted_in_accruing>
+//   WITNESS node=<u> ledger_index=<n> retrieved_unix=<t>
+//        validated=<b>
+//   DENY rule=<rule> url=<u>          (the Gate verdict, verbatim)
+//                                     exit 1
+//   REWARD_ERROR error=<node error | bad_response |
+//        transport> ...               exit 1
+//   REWARD_ERROR account_shape account=<a>   exit 2
+//   POLICY_ERROR ... (as Blood Gate)  exit 2
+//   REWARD_ERROR usage                exit 2
+//
+// The response cap is 1,048,576 bytes, the house ceiling,
+// declared here and in spell.yaml. One request per run.
+//
+// The account meets the Census shape check before the wire:
+// length, a leading 'r', the XRPL base58 alphabet. Shape only,
+// no checksum, stated in the open as Census stated it.
+//
+// Capabilities: pkg/http's declared set (Clock, Fs, Net, Process,
+// Random, Scheduler) plus this spell's own Fs read of the policy
+// file, the Clock for the witness line, and Stdio. Plain HTTP
+// only: pkg/tls is unaudited, and this spell speaks no https.
+// The spell holds no keys and signs nothing.
+
+namespace blood_reward
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 43 || b == 45 || b == 46
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45 || b == 46
+}
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_bracket_char(b: u8) -> bool {
+    is_hex(b) || b == 58 || b == 46
+}
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn find_or_end(s: str, needle: str) -> u64 {
+    s.find(needle) ?? s.len()
+}
+
+priv fn percent_ok(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 37 {
+            if i + 2 >= s.len() { return false }
+            if !is_hex(s.byte(i + 1)) || !is_hex(s.byte(i + 2)) { return false }
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    true
+}
+
+priv fn labels_ok(host: str) -> bool {
+    if host.len() == 0 { return false }
+    let first = host.byte(0)
+    if first == 46 || first == 45 { return false }
+    if host.byte(host.len() - 1) == 46 { return false }
+    let label_start = true
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if b == 46 {
+            if label_start { return false }
+            label_start = true
+        } else {
+            if label_start && b == 45 { return false }
+            label_start = false
+        }
+        i = i + 1
+    }
+    true
+}
+
+struct Parsed {
+    ok: bool,
+    reason: str,
+    scheme: str,
+    host: str,
+    bracketed: bool,
+    port: u64,
+    has_port: bool,
+}
+
+priv fn bad(reason: str) -> Parsed {
+    Parsed { ok: false, reason: reason.clone(), scheme: "", host: "", bracketed: false, port: 0, has_port: false }
+}
+
+// The Blood Vessel parse, returning fields instead of a verdict line. The
+// rules and their order are identical to blood-vessel v1.
+pub fn parse(url: str) -> Parsed {
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b < 33 || b == 127 { return bad("control_char") }
+        i = i + 1
+    }
+    let hash = find_or_end(url, "#")
+    let frag = if hash < url.len() { url[hash + 1..url.len()] } else { "" }
+    let rest = url[0..hash]
+    let colon = find_or_end(rest, ":")
+    if colon >= rest.len() { return bad("missing_scheme") }
+    let scheme_raw = rest[0..colon]
+    if scheme_raw.len() == 0 || !is_alpha(scheme_raw.byte(0)) { return bad("bad_scheme") }
+    let si: u64 = 1
+    while si < scheme_raw.len() {
+        if !is_scheme_char(scheme_raw.byte(si)) { return bad("bad_scheme") }
+        si = si + 1
+    }
+    if colon + 3 > rest.len() || rest[colon + 1..colon + 3] != "//" { return bad("missing_slashes") }
+    let after = rest[colon + 3..rest.len()]
+    let slash = find_or_end(after, "/")
+    let qmark = find_or_end(after, "?")
+    let auth_end = if slash < qmark { slash } else { qmark }
+    let authority = after[0..auth_end]
+    let tail = after[auth_end..after.len()]
+    if find_or_end(authority, "@") < authority.len() { return bad("credentials_in_url") }
+    let bracketed = authority.len() > 0 && authority.byte(0) == 91
+    let host = ""
+    let port_str = ""
+    let has_port = false
+    if bracketed {
+        let close = find_or_end(authority, "]")
+        if close >= authority.len() { return bad("bad_host_char") }
+        host = authority[1..close].clone()
+        let behind = authority[close + 1..authority.len()]
+        if behind.len() > 0 {
+            if behind.byte(0) != 58 { return bad("bad_host_char") }
+            has_port = true
+            port_str = behind[1..behind.len()].clone()
+        }
+    } else {
+        let c = find_or_end(authority, ":")
+        if c < authority.len() {
+            has_port = true
+            host = authority[0..c].clone()
+            port_str = authority[c + 1..authority.len()].clone()
+        } else {
+            host = authority.clone()
+        }
+    }
+    if host.len() == 0 { return bad("empty_host") }
+    if bracketed {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_bracket_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+    } else {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_host_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+        if !labels_ok(host) { return bad("bad_host_char") }
+    }
+    let port: u64 = 0
+    if has_port {
+        if port_str.len() == 0 { return bad("bad_port") }
+        let pi: u64 = 0
+        while pi < port_str.len() {
+            if !is_digit(port_str.byte(pi)) { return bad("bad_port") }
+            pi = pi + 1
+        }
+        let pj: u64 = 0
+        while pj < port_str.len() {
+            if port <= 65535 { port = port * 10 + (port_str.byte(pj) - 48).to_u64() }
+            pj = pj + 1
+        }
+        if port == 0 || port > 65535 { return bad("port_out_of_range") }
+    }
+    let path = ""
+    let query = ""
+    if tail.len() > 0 && tail.byte(0) == 47 {
+        let q = find_or_end(tail, "?")
+        path = tail[0..q].clone()
+        if q < tail.len() { query = tail[q + 1..tail.len()].clone() }
+    } else if tail.len() > 0 && tail.byte(0) == 63 {
+        query = tail[1..tail.len()].clone()
+    }
+    if !percent_ok(path) || !percent_ok(query) || !percent_ok(frag) { return bad("bad_percent") }
+    Parsed {
+        ok: true, reason: "", scheme: lower(scheme_raw), host: lower(host),
+        bracketed: bracketed, port: port, has_port: has_port,
+    }
+}
+
+struct Policy {
+    schemes: Vec<str>,
+    hosts: Vec<str>,
+    ports: Vec<u64>,
+    allow_http: bool,
+    allow_private: bool,
+    error_line: u64,
+}
+
+pub fn parse_policy(text: str) -> Policy {
+    let pol = Policy {
+        schemes: [], hosts: [], ports: [],
+        allow_http: false, allow_private: false, error_line: 0,
+    }
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 && line.byte(0) != 35 {
+            let sp = find_or_end(line, " ")
+            if sp >= line.len() {
+                pol.error_line = i + 1
+                return pol
+            }
+            let directive = line[0..sp]
+            let value = line[sp + 1..line.len()].trim()
+            if directive == "scheme" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.schemes.push(lower(value))
+            } else if directive == "host" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.hosts.push(lower(value))
+            } else if directive == "port" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                let digits = true
+                let di: u64 = 0
+                while di < value.len() {
+                    if !is_digit(value.byte(di)) { digits = false }
+                    di = di + 1
+                }
+                if !digits { pol.error_line = i + 1; return pol }
+                pol.ports.push(std.num.parse_u64(value) ?? 0)
+            } else if directive == "allow_http" || directive == "allow_private" {
+                if value != "true" && value != "false" {
+                    pol.error_line = i + 1
+                    return pol
+                }
+                if directive == "allow_http" {
+                    pol.allow_http = value == "true"
+                } else {
+                    pol.allow_private = value == "true"
+                }
+            } else {
+                pol.error_line = i + 1
+                return pol
+            }
+        }
+        i = i + 1
+    }
+    if pol.schemes.len() == 0 { pol.schemes.push("https") }
+    pol
+}
+
+// Four dot-separated decimal octets, each 0..255: (is_ip, a, b, c, d).
+priv fn ipv4(host: str) -> (bool, u64, u64, u64, u64) {
+    let parts: Vec<u64> = []
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i <= host.len() {
+        if i == host.len() || host.byte(i) == 46 {
+            if digits == 0 || digits > 3 || cur > 255 { return (false, 0, 0, 0, 0) }
+            parts.push(cur)
+            cur = 0
+            digits = 0
+        } else {
+            let b = host.byte(i)
+            if !is_digit(b) { return (false, 0, 0, 0, 0) }
+            cur = cur * 10 + (b - 48).to_u64()
+            digits = digits + 1
+        }
+        i = i + 1
+    }
+    if parts.len() != 4 { return (false, 0, 0, 0, 0) }
+    (true, parts[0], parts[1], parts[2], parts[3])
+}
+
+priv fn is_private_host(p: Parsed) -> bool {
+    if p.bracketed {
+        let h = p.host
+        if h == "::1" || h == "::" { return true }
+        if h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb") { return true }
+        if h.starts_with("fc") || h.starts_with("fd") { return true }
+        return false
+    }
+    if p.host == "localhost" { return true }
+    let (is_ip, a, b, _c, _d) = ipv4(p.host)
+    if !is_ip { return false }
+    if a == 0 || a == 10 || a == 127 { return true }
+    if a == 172 && b >= 16 && b <= 31 { return true }
+    if a == 192 && b == 168 { return true }
+    if a == 169 && b == 254 { return true }
+    if a == 100 && b >= 64 && b <= 127 { return true }
+    false
+}
+
+priv fn host_matches(pat: str, host: str) -> bool {
+    if pat == "*" { return true }
+    if pat == host { return true }
+    if pat.starts_with("*.") {
+        let suffix = pat[1..pat.len()]
+        return host.len() > suffix.len() && host.ends_with(suffix)
+    }
+    false
+}
+
+pub fn judge(pol: Policy, url: str) -> str {
+    let p = parse(url)
+    if !p.ok {
+        return "DENY rule=invalid_url reason=${p.reason} url=$url"
+    }
+    if p.scheme == "http" && !pol.allow_http {
+        return "DENY rule=cleartext_http url=$url"
+    }
+    let scheme_ok = false
+    let si: u64 = 0
+    while si < pol.schemes.len() {
+        if pol.schemes[si] == p.scheme { scheme_ok = true }
+        si = si + 1
+    }
+    if !scheme_ok {
+        return "DENY rule=scheme_not_allowed url=$url"
+    }
+    if is_private_host(p) && !pol.allow_private {
+        return "DENY rule=private_address url=$url"
+    }
+    if pol.ports.len() > 0 {
+        let effective = if p.has_port {
+            p.port
+        } else if p.scheme == "http" {
+            80
+        } else if p.scheme == "https" {
+            443
+        } else {
+            0
+        }
+        let port_ok = false
+        let pi: u64 = 0
+        while pi < pol.ports.len() {
+            if pol.ports[pi] == effective { port_ok = true }
+            pi = pi + 1
+        }
+        if !port_ok {
+            return "DENY rule=port_not_allowed url=$url"
+        }
+    }
+    let hi: u64 = 0
+    while hi < pol.hosts.len() {
+        if host_matches(pol.hosts[hi], p.host) {
+            return "ALLOW url=$url"
+        }
+        hi = hi + 1
+    }
+    "DENY rule=host_not_allowed url=$url"
+}
+
+priv fn in_alphabet(b: u8) -> bool {
+    let alphabet = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz"
+    let i: u64 = 0
+    while i < alphabet.len() {
+        if alphabet.byte(i) == b { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Shape only: length, the leading 'r', and the alphabet. Not a checksum.
+pub fn account_shape_ok(account: str) -> bool {
+    if account.len() < 25 || account.len() > 35 { return false }
+    if account.byte(0) != 114 { return false }
+    let i: u64 = 0
+    while i < account.len() {
+        if !in_alphabet(account.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+
+@derive(std.Json)
+struct AccountData {
+    Account: str,
+    Balance: str,
+    Flags: u64,
+    LedgerEntryType: str,
+    RewardAccumulator: Option<str>,
+    RewardLgrFirst: Option<u64>,
+    RewardLgrLast: Option<u64>,
+    RewardTime: Option<u64>,
+    Sequence: u64,
+}
+
+@derive(std.Json)
+struct RewardResult {
+    account_data: Option<AccountData>,
+    error: Option<str>,
+    ledger_index: Option<u64>,
+    status: Option<str>,
+    validated: Option<bool>,
+}
+
+@derive(std.Json)
+struct RewardResponse {
+    result: RewardResult,
+}
+
+pub fn decode_response(text: str) -> RewardResponse fails { std.json.Bad } {
+    std.json.decode<RewardResponse>(text.trim())?
+}
+
+priv fn opt_word(v: Option<u64>) -> str {
+    match v {
+        None => "absent",
+        Some(n) => "$n",
+    }
+}
+
+pub fn render(resp: RewardResponse, node_url: str, retrieved_unix: i64) -> (str, u8) {
+    let r = resp.result
+    if r.error is Some(e) {
+        return ("REWARD_ERROR error=$e node=$node_url\n", 1)
+    }
+    match r.account_data {
+        None => ("REWARD_ERROR error=bad_shape node=$node_url\n", 1),
+        Some(ad) => {
+            let idx = r.ledger_index ?? 0
+            let valid = r.validated ?? false
+            let opted = ad.RewardLgrFirst is Some(_)
+            let accum = match ad.RewardAccumulator {
+                None => "absent",
+                Some(h) => h,
+            }
+            let since = match ad.RewardLgrFirst {
+                None => "absent",
+                Some(f) => "${idx - f}",
+            }
+            let verdict = if opted { "opted_in_accruing" } else { "not_opted_in" }
+            ("REWARD account=${ad.Account} balance_drops=${ad.Balance} opted_in=$opted reward_accumulator=$accum reward_lgr_first=${opt_word(ad.RewardLgrFirst)} reward_lgr_last=${opt_word(ad.RewardLgrLast)} reward_time=${opt_word(ad.RewardTime)} ledgers_since_first=$since verdict=$verdict\nWITNESS node=$node_url ledger_index=$idx retrieved_unix=$retrieved_unix validated=$valid\n", 0)
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.write_out("REWARD_ERROR usage\n")?
+            2
+        } else if !(try { std.sys.Fs.exists(args[0])? } catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.write_out("POLICY_ERROR file=${args[0]}\n")?
+            2
+        } else {
+            let text = std.sys.Fs.read_text(args[0])?
+            let pol = parse_policy(text)
+            if pol.error_line > 0 {
+                std.sys.Stdio.write_out("POLICY_ERROR line=${pol.error_line}\n")?
+                2
+            } else if !account_shape_ok(args[1]) {
+                std.sys.Stdio.write_out("REWARD_ERROR account_shape account=${args[1]}\n")?
+                2
+            } else {
+                let node = if args.len() > 2 { args[2].clone() } else { "http://xahau-test.net:51234/" }
+                let verdict = judge(pol, node)
+                if verdict.starts_with("DENY") {
+                    std.sys.Stdio.write_out("${verdict}\n")?
+                    1
+                } else {
+                    let acct = args[1]
+                    let body = "{\"method\":\"account_info\",\"params\":[{\"account\":\"$acct\",\"ledger_index\":\"validated\"}]}"
+                    let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
+                    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+                        let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+                        let fetched: (str, bool) = try {
+                            let reply = post(node, body)?
+                            (reply, true)
+                        } catch {
+                            http.ClientError.Request { .. } => ("", false),
+                            http.ClientError.Response { .. } => ("", false),
+                        }
+                        if !fetched.1 {
+                            std.sys.Stdio.write_out("REWARD_ERROR error=transport node=$node\n")?
+                            1
+                        } else {
+                            let decoded: Option<RewardResponse> = try {
+                                .Some(decode_response(fetched.0)?)
+                            } catch {
+                                std.json.Bad { .. } => .None,
+                            }
+                            match decoded {
+                                None => {
+                                    std.sys.Stdio.write_out("REWARD_ERROR error=bad_response node=$node\n")?
+                                    1
+                                }
+                                Some(resp) => {
+                                    let (out, code) = render(resp, node, now)
+                                    std.sys.Stdio.write_out(out)?
+                                    code
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the recorded Pulse account reads as not opted in" {
+    let text = "{\"result\":{\"account_data\":{\"Account\":\"rJDxdW4oex8KsgPbb3bBSd9XwYWGrCCAJR\",\"AccountIndex\":\"f1cf\",\"Balance\":\"1001100000\",\"Flags\":0,\"HookNamespaces\":[\"DD3A53817945ECAFD78A2BA6EB90D4B3A71F57BEABBA0984C2E92A375C154451\"],\"HookStateCount\":3,\"LedgerEntryType\":\"AccountRoot\",\"OwnerCount\":4,\"PreviousTxnID\":\"E3FC86A5F372FE9AB53AB931C0BF374F1E7BF1313CAEE32307CDA37EE1AEDCDE\",\"PreviousTxnLgrSeq\":15238172,\"Sequence\":851547782,\"TouchCount\":\"4\",\"index\":\"4D861C25E3C0A258731BF3D05263D7371BCB49A6CB85FCCFFA92274C905A4483\"},\"account_flags\":{\"allowTrustLineClawback\":false,\"defaultRipple\":false,\"depositAuth\":false,\"disableMasterKey\":false,\"disallowIncomingCheck\":false,\"disallowIncomingNFTokenOffer\":false,\"disallowIncomingPayChan\":false,\"disallowIncomingRemit\":false,\"disallowIncomingTrustline\":false,\"disallowIncomingXRP\":false,\"globalFreeze\":false,\"noFreeze\":false,\"passwordSpent\":false,\"requireAuthorization\":false,\"requireDestinationTag\":false,\"tshCollect\":false,\"uriTokenIssuer\":false},\"ledger_hash\":\"E1804EE17E5A1DED35B8BBA75CEA73B11B91F442C164CA7690FD15A20E736A8E\",\"ledger_index\":15247645,\"status\":\"success\",\"validated\":true}}"
+    let resp = decode_response(text)?
+    let (out, code) = render(resp, "http://node/", 1766700000)
+    assert code == 0
+    assert out == "REWARD account=rJDxdW4oex8KsgPbb3bBSd9XwYWGrCCAJR balance_drops=1001100000 opted_in=false reward_accumulator=absent reward_lgr_first=absent reward_lgr_last=absent reward_time=absent ledgers_since_first=absent verdict=not_opted_in\nWITNESS node=http://node/ ledger_index=15247645 retrieved_unix=1766700000 validated=true\n"
+}
+
+test "an opted-in AccountRoot renders its facts and verdict" {
+    let text = "{\"result\":{\"account_data\":{\"Account\":\"rSyntheticOptedIn111111111111111\",\"Balance\":\"5000000\",\"Flags\":0,\"LedgerEntryType\":\"AccountRoot\",\"RewardAccumulator\":\"00000002540BE400\",\"RewardLgrFirst\":1000,\"RewardLgrLast\":1400,\"RewardTime\":800000000,\"Sequence\":7},\"ledger_index\":1500,\"status\":\"success\",\"validated\":true}}"
+    let resp = decode_response(text)?
+    let (out, code) = render(resp, "http://node/", 1766700000)
+    assert code == 0
+    assert out == "REWARD account=rSyntheticOptedIn111111111111111 balance_drops=5000000 opted_in=true reward_accumulator=00000002540BE400 reward_lgr_first=1000 reward_lgr_last=1400 reward_time=800000000 ledgers_since_first=500 verdict=opted_in_accruing\nWITNESS node=http://node/ ledger_index=1500 retrieved_unix=1766700000 validated=true\n"
+}
+
+test "a node error renders as its error" {
+    let text = "{\"result\":{\"error\":\"actNotFound\",\"status\":\"error\"}}"
+    let resp = decode_response(text)?
+    let (out, code) = render(resp, "http://node/", 1766700000)
+    assert code == 1
+    assert out == "REWARD_ERROR error=actNotFound node=http://node/\n"
+}
+
+fn post(url: str, body_text: str) -> str needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_text)
+        .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+        .with_max_response_bytes(1048576)
+    let resp = http.Client.execute(req)?
+    std.text.from_utf8_lossy(resp.bytes())
+}

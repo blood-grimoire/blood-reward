@@ -1,0 +1,38 @@
+name: blood-reward
+version: 0.1.0
+status: cast
+purpose: Evaluate Balance Reward eligibility from ledger facts: one account_info read, the AccountRoot reward fields (RewardAccumulator, RewardLgrFirst, RewardLgrLast, RewardTime — the Balance Adjustments statistics named in the Xahau documentation and in blood-xrpl's fields_xahau.blood) reported as found, and the verdict the facts earn (not_opted_in, or opted_in_accruing). The spell reports; it never claims.
+stance: open-local
+capabilities:
+  - pkg/http (declared by the package — Clock, Fs, Net, Process, Random, Scheduler)
+  - std.sys.Fs
+  - std.sys.Clock
+  - std.sys.Stdio
+declared_vs_enforced:
+  declared: pkg/http's wide capability set (Clock, Fs, Net, Process, Random, Scheduler), reported as declared, not hidden; plus this spell's own Fs read of the policy file and the Clock
+  enforced: the Gate judgement runs before the request is built and a DENY ends the run with no wire contact; the parsed policy becomes the ClientFetchConfig, so judge and client read the same document in the same run; the account meets the Census shape check before the wire; the response limit is enforced by pkg/http at the wire; the spell's code expresses exactly one read method (account_info) and no transaction build, prepare, signature, or submission path exists in it — in particular no ClaimReward path
+prohibited:
+  - signing
+  - transaction_submission
+  - claim_reward_construction (the claim build waits for a separate signing ruling that does not exist; this spell must not grow one)
+  - https (pkg/tls is unaudited)
+  - retries
+deterministic: true
+inputs:
+  argv: the policy file path, the account, then optionally the node URL (default http://xahau-test.net:51234/)
+outputs:
+  stdout: the spell's verdict lines as specified in the source header of main.blood and in SPELL.md (a REWARD line with the facts and the verdict; a WITNESS line; or the Gate DENY line verbatim; or REWARD_ERROR / POLICY_ERROR)
+  exit_code: 0 on a rendered verdict, 1 on a denial or a node or transport error, 2 on a shape, policy, or usage error
+limits:
+  response_bytes: 1048576, enforced at the wire by pkg/http
+  timeout_ms: 20000
+  requests_per_run: 1
+verification:
+  unit_tests: { required: true, result: "pass, 3 of 3 (the recorded Pulse account reads as not opted in; a synthetic opted-in AccountRoot renders its facts, its computed ledgers_since_first, and the opted_in_accruing verdict; a node error renders as its error)" }
+  negative_tests: { required: true, result: "pass, a denying policy earns DENY with no wire contact; a malformed account earns its shape error before any judgement, and a tallying proxy in front of Mock counts zero reaching the server" }
+  property_tests: { required: true, result: "pass, the cross-check's Python render agrees with the Blood render on the recorded fixture" }
+  independent_implementation: { required: true, result: "pass, reward.py agrees on the lab fixture render, the denial, and the shape refusal, and renders the live Xahau testnet facts for the court's four accounts (Pulse, Ribcage, Transfusion, Bloodbank) read over HTTPS by the cross-check — all four not_opted_in, as found (the node's plain-HTTP port does not answer from this machine and the spell speaks no https)" }
+  independent_review: { required: true, result: pending }
+communion:
+  speaks_to: [COM-03, COM-06, COM-07, COM-11]
+  gates_passed: none — the COM battery stands 0/12
