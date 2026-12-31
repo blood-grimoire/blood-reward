@@ -546,7 +546,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
                     let acct = args[1]
                     let body = "{\"method\":\"account_info\",\"params\":[{\"account\":\"$acct\",\"ledger_index\":\"validated\"}]}"
                     let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
-                    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+                    provide { http.DnsLookup, http.ClientFetch(cfg), tls.Unaudited } {
                         let now = std.sys.Clock.wall().ns / 1_000_000_000i64
                         let fetched: (str, bool) = try {
                             let reply = post(node, body)?
